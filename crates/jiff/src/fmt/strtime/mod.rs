@@ -161,7 +161,7 @@ strings, the strings are matched without regard to ASCII case.
 | `%%` | `%%` | A literal `%`. |
 | `%A`, `%a` | `Sunday`, `Sun` | The full and abbreviated weekday, respectively. |
 | `%B`, `%b`, `%h` | `June`, `Jun`, `Jun` | The full and abbreviated month name, respectively. |
-| `%C` | `20` | The century of the year. No padding. |
+| `%C` | `20` | The century of the year. No padding. When parsed with `%y`, the two make up the year. |
 | `%c` | `2024 M07 14, Sun 17:31:59` | The date and clock time via [`Custom`]. Supported when formatting only. |
 | `%D` | `7/14/24` | Equivalent to `%m/%d/%y`. |
 | `%d`, `%e` | `25`, ` 5` | The day of the month. `%d` is zero-padded, `%e` is space padded. |
@@ -993,7 +993,13 @@ impl BrokenDownTime {
     #[inline]
     fn parse_mono(fmt: &[u8], inp: &[u8]) -> Result<BrokenDownTime, Error> {
         let mut pieces = BrokenDownTime::default();
-        let mut p = Parser { fmt, inp, tm: &mut pieces };
+        let mut p = Parser {
+            fmt,
+            inp,
+            tm: &mut pieces,
+            century: None,
+            year_of_century: None,
+        };
         p.parse().context(E::FailedStrptime)?;
         if !p.inp.is_empty() {
             return Err(Error::from(E::unconsumed(p.inp)));
@@ -1098,7 +1104,13 @@ impl BrokenDownTime {
     ) -> Result<(BrokenDownTime, usize), Error> {
         let mkoffset = util::parse::offseter(inp);
         let mut pieces = BrokenDownTime::default();
-        let mut p = Parser { fmt, inp, tm: &mut pieces };
+        let mut p = Parser {
+            fmt,
+            inp,
+            tm: &mut pieces,
+            century: None,
+            year_of_century: None,
+        };
         p.parse().context(E::FailedStrptime)?;
         let remainder = mkoffset(p.inp);
         Ok((pieces, remainder))

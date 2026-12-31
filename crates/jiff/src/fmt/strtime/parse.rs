@@ -17,6 +17,10 @@ pub(super) struct Parser<'f, 'i, 't> {
     pub(super) fmt: &'f [u8],
     pub(super) inp: &'i [u8],
     pub(super) tm: &'t mut BrokenDownTime,
+    /// The century from `%C` and the year within it from `%y`. Either one
+    /// gives a year by itself, but together they're two parts of one year.
+    pub(super) century: Option<i16>,
+    pub(super) year_of_century: Option<i16>,
 }
 
 impl<'f, 'i, 't> Parser<'f, 'i, 't> {
@@ -260,9 +264,16 @@ impl<'f, 'i, 't> Parser<'f, 'i, 't> {
 
     /// Parses `%D`, which is equivalent to `%m/%d/%y`.
     fn parse_american_date(&mut self) -> Result<(), Error> {
-        let mut p = Parser { fmt: b"%m/%d/%y", inp: self.inp, tm: self.tm };
+        let mut p = Parser {
+            fmt: b"%m/%d/%y",
+            inp: self.inp,
+            tm: self.tm,
+            century: self.century,
+            year_of_century: self.year_of_century,
+        };
         p.parse_format()?;
         self.inp = p.inp;
+        self.year_of_century = p.year_of_century;
         self.bump_fmt();
         Ok(())
     }
@@ -288,7 +299,13 @@ impl<'f, 'i, 't> Parser<'f, 'i, 't> {
 
     /// Parses `%T`, which is equivalent to `%H:%M:%S`.
     fn parse_clock_secs(&mut self) -> Result<(), Error> {
-        let mut p = Parser { fmt: b"%H:%M:%S", inp: self.inp, tm: self.tm };
+        let mut p = Parser {
+            fmt: b"%H:%M:%S",
+            inp: self.inp,
+            tm: self.tm,
+            century: None,
+            year_of_century: None,
+        };
         p.parse_format()?;
         self.inp = p.inp;
         self.bump_fmt();
@@ -297,7 +314,13 @@ impl<'f, 'i, 't> Parser<'f, 'i, 't> {
 
     /// Parses `%R`, which is equivalent to `%H:%M`.
     fn parse_clock_nosecs(&mut self) -> Result<(), Error> {
-        let mut p = Parser { fmt: b"%H:%M", inp: self.inp, tm: self.tm };
+        let mut p = Parser {
+            fmt: b"%H:%M",
+            inp: self.inp,
+            tm: self.tm,
+            century: None,
+            year_of_century: None,
+        };
         p.parse_format()?;
         self.inp = p.inp;
         self.bump_fmt();
@@ -363,7 +386,13 @@ impl<'f, 'i, 't> Parser<'f, 'i, 't> {
 
     /// Parses `%F`, which is equivalent to `%Y-%m-%d`.
     fn parse_iso_date(&mut self) -> Result<(), Error> {
-        let mut p = Parser { fmt: b"%Y-%m-%d", inp: self.inp, tm: self.tm };
+        let mut p = Parser {
+            fmt: b"%Y-%m-%d",
+            inp: self.inp,
+            tm: self.tm,
+            century: None,
+            year_of_century: None,
+        };
         p.parse_format()?;
         self.inp = p.inp;
         self.bump_fmt();
@@ -774,20 +803,21 @@ impl<'f, 'i, 't> Parser<'f, 'i, 't> {
     /// Parses `%y`, which is equivalent to a 2-digit year.
     ///
     /// The numbers 69-99 refer to 1969-1999, while 00-68 refer to 2000-2068.
+    /// With `%C`, they're instead the year within that century.
     fn parse_year2(&mut self, ext: Extension) -> Result<(), Error> {
         let (year, inp) = ext
             .parse_number(2, Flag::PadZero, self.inp)
             .context(PE::ParseYearTwoDigit)?;
         self.inp = inp;
 
-        let mut year =
+        let year =
             b::YearTwoDigit::check(year).context(PE::ParseYearTwoDigit)?;
-        if year <= 68 {
-            year += 2000;
-        } else {
-            year += 1900;
-        }
-        self.tm.year = Some(year);
+        self.year_of_century = Some(year);
+        self.tm.year = Some(match self.century {
+            Some(century) => year_in_century(century, year),
+            None if year <= 68 => year + 2000,
+            None => year + 1900,
+        });
         self.bump_fmt();
         Ok(())
     }
@@ -809,7 +839,14 @@ impl<'f, 'i, 't> Parser<'f, 'i, 't> {
         // 100 will never overflow.
         let year = century.checked_mul(100).unwrap();
         // I believe the error condition here is impossible.
-        self.tm.year = Some(b::Year::check(year).context(PE::ParseCentury)?);
+        let mut year = b::Year::check(year).context(PE::ParseCentury)?;
+        // OK because century is in the range -99..=99.
+        let century = year / 100;
+        self.century = Some(century);
+        if let Some(year_of_century) = self.year_of_century {
+            year = year_in_century(century, year_of_century);
+        }
+        self.tm.year = Some(year);
         self.bump_fmt();
         Ok(())
     }
@@ -922,6 +959,17 @@ impl Extension {
 ///
 /// This also returns the remaining unparsed input.
 #[cfg_attr(feature = "perf-inline", inline(always))]
+/// Returns the year made of a century and the year within it. The latter has
+/// no sign of its own, so it takes the one of the century.
+fn year_in_century(century: i16, year_of_century: i16) -> i16 {
+    // OK because century is in -99..=99 and year_of_century in 0..=99.
+    if century < 0 {
+        century * 100 - year_of_century
+    } else {
+        century * 100 + year_of_century
+    }
+}
+
 fn parse_optional_sign<'i>(input: &'i [u8]) -> (i64, &'i [u8]) {
     if input.is_empty() {
         (1, input)
@@ -1385,6 +1433,28 @@ mod tests {
         insta::assert_debug_snapshot!(
             p("%C-%m-%d", "-0-07-01"),
             @"0000-07-01",
+        );
+
+        // With `%y`, `%C` gives the century of that year, in either order.
+        insta::assert_debug_snapshot!(
+            p("%C%y-%m-%d", "1850-07-04"),
+            @"1850-07-04",
+        );
+        insta::assert_debug_snapshot!(
+            p("%y %C-%m-%d", "24 20-07-04"),
+            @"2024-07-04",
+        );
+        insta::assert_debug_snapshot!(
+            p("%C %D", "21 7/04/85"),
+            @"2185-07-04",
+        );
+        insta::assert_debug_snapshot!(
+            p("%m/%d/%y %C", "7/04/05 0"),
+            @"0005-07-04",
+        );
+        insta::assert_debug_snapshot!(
+            p("%C%y-%m-%d", "-1250-07-04"),
+            @"-001250-07-04",
         );
 
         insta::assert_snapshot!(
